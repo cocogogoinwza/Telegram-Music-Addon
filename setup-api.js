@@ -101,7 +101,7 @@ function getLibraryTracksCount() {
 }
 
 function readEnvMap() {
-  const map = {};
+  const map = { ...process.env };
   if (fs.existsSync(envPath)) {
     const lines = fs.readFileSync(envPath, 'utf-8').split('\n');
     for (const line of lines) {
