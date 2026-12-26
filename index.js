@@ -15,6 +15,13 @@ const { NewMessage } = require('telegram/events');
 const mm = require('music-metadata');
 const setupApi = require('./setup-api');
 const tunnel = require('./tunnel');
+const {
+  MB,
+  copySliceIndependent,
+  ByteLRU,
+  PrewarmScheduler,
+  AdaptiveMemoryGuard,
+} = require('./memory-cache');
 
 setupApi.setGetActiveClient(() => client);
 setupApi.setGetTracksCount(() => trackIndex.length);
@@ -200,19 +207,101 @@ class SimpleLRU {
   }
 }
 
-const mediaCache = new SimpleLRU(10000);
+const MEDIA_CACHE_MAX_ENTRIES = Math.max(500, parseInt(cleanEnv(process.env.MEDIA_CACHE_MAX_ENTRIES), 10) || 2500);
+const MEDIA_CACHE_EMERGENCY_ENTRIES = Math.min(500, MEDIA_CACHE_MAX_ENTRIES);
+const mediaCache = new SimpleLRU(MEDIA_CACHE_MAX_ENTRIES);
 
 function updateMediaCacheCapacity() {
-  const dynamicCap = Math.max(10000, Math.ceil(trackIndex.length * 1.5));
-  if (mediaCache.maxSize !== dynamicCap) {
+  const dynamicCap = Math.min(MEDIA_CACHE_MAX_ENTRIES, Math.max(500, Math.ceil(trackIndex.length * 1.2)));
+  if (memoryGuard.state === 'normal' && mediaCache.maxSize !== dynamicCap) {
     mediaCache.maxSize = dynamicCap;
   }
 }
-const fastStartCache = new SimpleLRU(6);
-const FAST_START_BYTES = 6 * 1024 * 1024; // Exactly 12 blocks of 512KB (6.0 MB)
 
-// LRU cache for audio headers and tag slices (128KB - 256KB, up to 150 tracks)
-const tagSliceCache = new SimpleLRU(150);
+// Adaptive RAM cache configuration (tuned for 512 MB Render containers)
+const FAST_START_BYTES = Math.max(
+  512 * 1024,
+  Math.min(6 * MB, Math.round((parseFloat(cleanEnv(process.env.FAST_START_MB)) || 2) * MB))
+); // Default 2.0 MB (4 blocks of 512KB)
+const FAST_START_MAX_BYTES = Math.max(
+  16 * MB,
+  Math.round((parseFloat(cleanEnv(process.env.FAST_START_MAX_MB)) || 150) * MB)
+); // Default 150 MB
+const FAST_START_PRESSURE_BYTES = Math.min(
+  FAST_START_MAX_BYTES,
+  Math.max(8 * MB, Math.round((parseFloat(cleanEnv(process.env.FAST_START_PRESSURE_MB)) || 64) * MB))
+); // Default 64 MB under pressure
+
+const TAG_SLICE_BYTES = 256 * 1024;
+const TAG_SLICE_MAX_BYTES = 24 * MB;
+const TAG_SLICE_PRESSURE_BYTES = 8 * MB;
+
+const MEMORY_PRESSURE_MB = Math.max(128, parseFloat(cleanEnv(process.env.MEMORY_PRESSURE_MB)) || 350);
+const MEMORY_EMERGENCY_MB = Math.max(MEMORY_PRESSURE_MB + 20, parseFloat(cleanEnv(process.env.MEMORY_EMERGENCY_MB)) || 405);
+const MAX_CONCURRENT_PREWARMS = Math.max(1, parseInt(cleanEnv(process.env.MAX_CONCURRENT_PREWARMS), 10) || 2);
+const MAX_PREWARM_QUEUE = Math.max(0, parseInt(cleanEnv(process.env.MAX_PREWARM_QUEUE), 10) || 4);
+
+const fastStartCache = new ByteLRU({ maxBytes: FAST_START_MAX_BYTES });
+const tagSliceCache = new ByteLRU({ maxBytes: TAG_SLICE_MAX_BYTES });
+
+// Tracks active HTTP audio streams so memory eviction never drops a currently playing song
+const activeStreamCounts = new Map();
+function markStreamActive(trackId) {
+  const k = String(trackId);
+  activeStreamCounts.set(k, (activeStreamCounts.get(k) || 0) + 1);
+}
+function markStreamInactive(trackId) {
+  const k = String(trackId);
+  const next = (activeStreamCounts.get(k) || 0) - 1;
+  if (next <= 0) activeStreamCounts.delete(k);
+  else activeStreamCounts.set(k, next);
+}
+function getProtectedTrackIds() {
+  return new Set(activeStreamCounts.keys());
+}
+
+const inFlightPrewarms = new Set();
+const inFlightPrewarmIters = new Map();
+const prewarmScheduler = new PrewarmScheduler({
+  maxConcurrent: MAX_CONCURRENT_PREWARMS,
+  maxQueue: MAX_PREWARM_QUEUE,
+});
+
+function abortNonProtectedPrewarms(protectedKeys = new Set()) {
+  let aborted = 0;
+  for (const [id, iter] of Array.from(inFlightPrewarmIters.entries())) {
+    if (protectedKeys && protectedKeys.has(id)) continue;
+    inFlightPrewarmIters.delete(id);
+    aborted++;
+    if (iter) {
+      iter.left = 0;
+      if (typeof iter.close === 'function') iter.close().catch(() => {});
+    }
+  }
+  return aborted;
+}
+
+const memoryGuard = new AdaptiveMemoryGuard({
+  fastStartCache,
+  tagSliceCache,
+  mediaCache,
+  prewarmScheduler,
+  getProtectedKeys: getProtectedTrackIds,
+  abortNonProtectedPrewarms,
+  pressureRssBytes: Math.round(MEMORY_PRESSURE_MB * MB),
+  emergencyRssBytes: Math.round(MEMORY_EMERGENCY_MB * MB),
+  normalFastStartBytes: FAST_START_MAX_BYTES,
+  pressureFastStartBytes: FAST_START_PRESSURE_BYTES,
+  normalTagSliceBytes: TAG_SLICE_MAX_BYTES,
+  pressureTagSliceBytes: TAG_SLICE_PRESSURE_BYTES,
+  normalMediaEntries: MEDIA_CACHE_MAX_ENTRIES,
+  emergencyMediaEntries: MEDIA_CACHE_EMERGENCY_ENTRIES,
+  onLog: (tag, msg) => logCli(tag, msg),
+});
+
+setInterval(() => {
+  memoryGuard.check('periodic');
+}, 5000).unref();
 
 const recentRequests = [];
 function recordRequest(entry) {
@@ -512,13 +601,10 @@ function parseMp4Duration(buf) {
   return undefined;
 }
 
-const inFlightPrewarms = new Set();
-const inFlightPrewarmIters = new Map();
-
-async function prewarmTrackPreamble(trackId, media, title) {
-  const idStr = String(trackId);
-  const existing = fastStartCache.get(idStr);
+async function runPrewarmTrackPreamble(idStr, media, title) {
+  const existing = fastStartCache.peek(idStr);
   if (existing && existing.length >= FAST_START_BYTES) return;
+  if (!memoryGuard.canPrewarm()) return;
   if (inFlightPrewarms.has(idStr)) return;
   inFlightPrewarms.add(idStr);
 
@@ -528,6 +614,7 @@ async function prewarmTrackPreamble(trackId, media, title) {
 
     let hasRefreshed = false;
     while (true) {
+      if (!memoryGuard.canPrewarm()) return;
       const iter = client.iterDownload({
         file: targetMedia,
         offset: bigInt(0),
@@ -539,25 +626,26 @@ async function prewarmTrackPreamble(trackId, media, title) {
         const preambleChunks = [];
         let bytesCollected = 0;
         for await (const chunk of iter) {
-          if (!inFlightPrewarmIters.has(idStr)) {
+          if (!inFlightPrewarmIters.has(idStr) || memoryGuard.state !== 'normal') {
             iter.left = 0;
             await iter.close().catch(() => {});
             break;
           }
           const needed = FAST_START_BYTES - bytesCollected;
-          preambleChunks.push(chunk.slice(0, needed));
+          preambleChunks.push(chunk.length <= needed ? chunk : copySliceIndependent(chunk, 0, needed));
           bytesCollected += Math.min(chunk.length, needed);
           if (bytesCollected >= FAST_START_BYTES) {
             break;
           }
         }
-        if (preambleChunks.length > 0) {
+        if (preambleChunks.length > 0 && memoryGuard.check('prewarm_commit').state === 'normal') {
           const preamble = Buffer.concat(preambleChunks);
-          fastStartCache.set(idStr, preamble);
-          tagSliceCache.set(idStr, preamble.slice(0, Math.min(preamble.length, 256 * 1024)));
+          const protectedKeys = getProtectedTrackIds();
+          fastStartCache.set(idStr, preamble, protectedKeys);
+          tagSliceCache.set(idStr, copySliceIndependent(preamble, 0, Math.min(preamble.length, TAG_SLICE_BYTES)), protectedKeys);
           if (bytesCollected >= FAST_START_BYTES || !iter.left) {
-            const sizeFormatted = preamble.length >= 1024 * 1024
-              ? `${(preamble.length / (1024 * 1024)).toFixed(1)} MB`
+            const sizeFormatted = preamble.length >= MB
+              ? `${(preamble.length / MB).toFixed(1)} MB`
               : `${Math.round(preamble.length / 1024)} KB`;
             logCli('BUFFER', `Prewarmed ${BOLD}${sizeFormatted}${RESET} -> ID: ${BOLD}${idStr}${RESET}`);
           }
@@ -586,6 +674,18 @@ async function prewarmTrackPreamble(trackId, media, title) {
     inFlightPrewarmIters.delete(idStr);
     inFlightPrewarms.delete(idStr);
   }
+}
+
+async function prewarmTrackPreamble(trackId, media, title) {
+  const idStr = String(trackId);
+  const existing = fastStartCache.peek(idStr);
+  if (existing && existing.length >= FAST_START_BYTES) return;
+  if (inFlightPrewarms.has(idStr)) return;
+  prewarmScheduler.schedule(
+    idStr,
+    () => runPrewarmTrackPreamble(idStr, media, title),
+    () => memoryGuard.canPrewarm()
+  );
 }
 
 async function parseTrackMessage(msg, cacheMedia = true) {
@@ -2290,12 +2390,22 @@ app.get('/artwork/:id', async (req, res) => {
 });
 
 async function streamAudioTrack(trackId, req, res) {
+  const trackKey = String(trackId);
   const reqStart = Date.now();
   let isConnectionClosed = false;
   let iterator = null;
+  let activeStreamReleased = false;
+  markStreamActive(trackKey);
+
+  const releaseActiveStream = () => {
+    if (activeStreamReleased) return;
+    activeStreamReleased = true;
+    markStreamInactive(trackKey);
+  };
 
   req.on('close', () => {
     isConnectionClosed = true;
+    releaseActiveStream();
     if (iterator) {
       iterator.left = 0;
       if (typeof iterator.close === 'function') {
@@ -2490,7 +2600,11 @@ async function streamAudioTrack(trackId, req, res) {
     if (useFastStart) {
       const preambleSlice = cachedPreamble.slice(start, Math.min(cachedPreamble.length, start + bytesNeeded));
       if (!tagSliceCache.has(trackId)) {
-        tagSliceCache.set(trackId, cachedPreamble.slice(0, Math.min(cachedPreamble.length, 256 * 1024)));
+        tagSliceCache.set(
+          trackId,
+          copySliceIndependent(cachedPreamble, 0, Math.min(cachedPreamble.length, TAG_SLICE_BYTES)),
+          getProtectedTrackIds()
+        );
       }
       const canContinue = res.write(preambleSlice);
       bytesSent += preambleSlice.length;
@@ -2511,115 +2625,139 @@ async function streamAudioTrack(trackId, req, res) {
     // Stream remaining bytes live from Telegram MTProto
     let currentMedia = media;
     let hasRefreshedRef = false;
-    let existingCacheBuf = fastStartCache.get(trackId);
+    let existingCacheBuf = fastStartCache.peek(trackId);
     let cacheBytesCollected = existingCacheBuf ? existingCacheBuf.length : 0;
     const preambleChunks = existingCacheBuf ? [existingCacheBuf] : [];
+    let preambleDirty = false;
+    let preambleCommitted = false;
 
-    while (bytesSent < bytesNeeded && !isConnectionClosed && !res.writableEnded && !res.destroyed) {
-      const currentBytePos = start + bytesSent;
-      // Align request offset to dynamicBlockSize boundary to prevent MTProto 400: OFFSET_INVALID
-      const alignedOffset = Math.floor(currentBytePos / dynamicBlockSize) * dynamicBlockSize;
-      let skipBytes = currentBytePos - alignedOffset;
+    const commitPreamble = (isFull) => {
+      if (!preambleDirty || preambleCommitted || preambleChunks.length === 0) return;
+      preambleCommitted = true;
+      preambleDirty = false;
+      const guardRes = memoryGuard.check('stream_cache');
+      if (guardRes.state === 'emergency' && !activeStreamCounts.has(trackKey)) {
+        preambleChunks.length = 0;
+        return;
+      }
+      const combined = Buffer.concat(preambleChunks);
+      preambleChunks.length = 0;
+      const protectedKeys = getProtectedTrackIds();
+      fastStartCache.set(trackId, combined, protectedKeys);
+      if (!tagSliceCache.has(trackId)) {
+        tagSliceCache.set(
+          trackId,
+          copySliceIndependent(combined, 0, Math.min(combined.length, TAG_SLICE_BYTES)),
+          protectedKeys
+        );
+      }
+      if (isFull && !isWebDav) {
+        const sizeFormatted = combined.length >= MB
+          ? `${(combined.length / MB).toFixed(1)} MB`
+          : `${Math.round(combined.length / 1024)} KB`;
+        logCli('BUFFER', `Prewarmed ${BOLD}${sizeFormatted}${RESET} -> ID: ${BOLD}${trackId}${RESET}`);
+      }
+    };
 
-      iterator = client.iterDownload({
-        file: currentMedia,
-        offset: bigInt(alignedOffset),
-        requestSize: dynamicBlockSize,
-      });
+    try {
+      while (bytesSent < bytesNeeded && !isConnectionClosed && !res.writableEnded && !res.destroyed) {
+        const currentBytePos = start + bytesSent;
+        // Align request offset to dynamicBlockSize boundary to prevent MTProto 400: OFFSET_INVALID
+        const alignedOffset = Math.floor(currentBytePos / dynamicBlockSize) * dynamicBlockSize;
+        let skipBytes = currentBytePos - alignedOffset;
+        let chunkOffset = alignedOffset;
 
-      try {
-        for await (const chunk of iterator) {
-          if (isConnectionClosed || res.writableEnded || res.destroyed) {
-            iterator.left = 0;
-            await iterator.close().catch(() => {});
-            break;
-          }
+        iterator = client.iterDownload({
+          file: currentMedia,
+          offset: bigInt(alignedOffset),
+          requestSize: dynamicBlockSize,
+        });
 
-          if (start === 0 && !tagSliceCache.has(trackId)) {
-            const sliceLen = Math.min(256 * 1024, chunk.length);
-            if (sliceLen > 0) {
-              tagSliceCache.set(trackId, chunk.slice(0, sliceLen));
+        try {
+          for await (const chunk of iterator) {
+            if (isConnectionClosed || res.writableEnded || res.destroyed) {
+              iterator.left = 0;
+              await iterator.close().catch(() => {});
+              break;
             }
-          }
 
-          // Populate/extend fastStartCache up to FAST_START_BYTES only for real playback starts (start === 0)
-          // This prevents background tag reads from evicting playing songs from RAM cache!
-          if (start === 0 && alignedOffset === cacheBytesCollected && cacheBytesCollected < FAST_START_BYTES) {
-            const needed = FAST_START_BYTES - cacheBytesCollected;
-            const slice = chunk.slice(0, needed);
-            preambleChunks.push(slice);
-            cacheBytesCollected += slice.length;
-            if (cacheBytesCollected >= FAST_START_BYTES || cacheBytesCollected >= totalSize) {
-              const fullPreamble = Buffer.concat(preambleChunks);
-              fastStartCache.set(trackId, fullPreamble);
-              tagSliceCache.set(trackId, fullPreamble.slice(0, Math.min(fullPreamble.length, 256 * 1024)));
-              const sizeFormatted = fullPreamble.length >= 1024 * 1024
-                ? `${(fullPreamble.length / (1024 * 1024)).toFixed(1)} MB`
-                : `${Math.round(fullPreamble.length / 1024)} KB`;
-              if (!isWebDav) {
-                logCli('BUFFER', `Prewarmed ${BOLD}${sizeFormatted}${RESET} -> ID: ${BOLD}${trackId}${RESET}`);
+            if (start === 0 && chunkOffset === 0 && !tagSliceCache.has(trackId)) {
+              const sliceLen = Math.min(TAG_SLICE_BYTES, chunk.length);
+              if (sliceLen > 0) {
+                tagSliceCache.set(trackId, copySliceIndependent(chunk, 0, sliceLen), getProtectedTrackIds());
               }
-            } else {
-              const partial = Buffer.concat(preambleChunks);
-              fastStartCache.set(trackId, partial);
-              tagSliceCache.set(trackId, partial.slice(0, Math.min(partial.length, 256 * 1024)));
+            }
+
+            // Populate/extend fastStartCache up to FAST_START_BYTES once (no per-chunk Buffer.concat churn)
+            if (start === 0 && !preambleCommitted && chunkOffset === cacheBytesCollected && cacheBytesCollected < FAST_START_BYTES) {
+              const needed = FAST_START_BYTES - cacheBytesCollected;
+              const slice = chunk.length <= needed ? chunk : copySliceIndependent(chunk, 0, needed);
+              preambleChunks.push(slice);
+              cacheBytesCollected += slice.length;
+              preambleDirty = true;
+              if (cacheBytesCollected >= FAST_START_BYTES || cacheBytesCollected >= totalSize) {
+                commitPreamble(true);
+              }
+            }
+            chunkOffset += chunk.length;
+
+            // Discard unaligned preamble if currentBytePos was not on a block boundary
+            let usableChunk = chunk;
+            if (skipBytes > 0) {
+              if (chunk.length <= skipBytes) {
+                skipBytes -= chunk.length;
+                continue;
+              }
+              usableChunk = chunk.slice(skipBytes);
+              skipBytes = 0;
+            }
+
+            let toSend = usableChunk;
+            let shouldBreak = false;
+
+            if (bytesSent + usableChunk.length > bytesNeeded) {
+              toSend = usableChunk.slice(0, bytesNeeded - bytesSent);
+              shouldBreak = true;
+            }
+
+            bytesSent += toSend.length;
+            maybeLogPlayback(bytesSent);
+            if (bytesSent >= bytesNeeded) {
+              shouldBreak = true;
+            }
+
+            const canContinue = res.write(toSend);
+            if (!canContinue && !res.writableEnded && !res.destroyed && !isConnectionClosed) {
+              await waitForDrain();
+            }
+
+            if (shouldBreak || isConnectionClosed) {
+              iterator.left = 0;
+              await iterator.close().catch(() => {});
+              break;
             }
           }
-
-          // Discard unaligned preamble if currentBytePos was not on a block boundary
-          let usableChunk = chunk;
-          if (skipBytes > 0) {
-            if (chunk.length <= skipBytes) {
-              skipBytes -= chunk.length;
+          break;
+        } catch (iterErr) {
+          if (!hasRefreshedRef && isFileReferenceError(iterErr)) {
+            hasRefreshedRef = true;
+            console.warn(`[FileRef] File reference expired for "${track.title}" (ID: ${trackId}). Refreshing from Telegram cloud...`);
+            const freshMedia = await getMediaForTrack(trackId, true);
+            if (freshMedia) {
+              currentMedia = freshMedia;
+              console.log(`[FileRef] Refreshed file reference for "${track.title}" (ID: ${trackId}). Resuming stream from byte ${start + bytesSent}...`);
               continue;
             }
-            usableChunk = chunk.slice(skipBytes);
-            skipBytes = 0;
           }
-
-          let toSend = usableChunk;
-          let shouldBreak = false;
-
-          if (bytesSent + usableChunk.length > bytesNeeded) {
-            toSend = usableChunk.slice(0, bytesNeeded - bytesSent);
-            shouldBreak = true;
-          }
-
-          bytesSent += toSend.length;
-          maybeLogPlayback(bytesSent);
-          if (bytesSent >= bytesNeeded) {
-            shouldBreak = true;
-          }
-
-          const canContinue = res.write(toSend);
-          if (!canContinue && !res.writableEnded && !res.destroyed && !isConnectionClosed) {
-            await waitForDrain();
-          }
-
-          if (shouldBreak || isConnectionClosed) {
-            iterator.left = 0;
-            await iterator.close().catch(() => {});
-            break;
-          }
+          throw iterErr;
         }
-        break;
-      } catch (iterErr) {
-        if (!hasRefreshedRef && isFileReferenceError(iterErr)) {
-          hasRefreshedRef = true;
-          console.warn(`[FileRef] File reference expired for "${track.title}" (ID: ${trackId}). Refreshing from Telegram cloud...`);
-          const freshMedia = await getMediaForTrack(trackId, true);
-          if (freshMedia) {
-            currentMedia = freshMedia;
-            console.log(`[FileRef] Refreshed file reference for "${track.title}" (ID: ${trackId}). Resuming stream from byte ${start + bytesSent}...`);
-            continue;
-          }
-        }
-        throw iterErr;
       }
-    }
 
-    if (!res.writableEnded && !isConnectionClosed) {
-      res.end();
+      if (!res.writableEnded && !isConnectionClosed) {
+        res.end();
+      }
+    } finally {
+      commitPreamble(false);
     }
   } catch (err) {
     if (!isConnectionClosed && !res.destroyed) {
@@ -2627,6 +2765,8 @@ async function streamAudioTrack(trackId, req, res) {
       if (!res.headersSent) res.status(500).send(err.message);
       else res.end();
     }
+  } finally {
+    releaseActiveStream();
   }
 }
 
@@ -2924,19 +3064,28 @@ app.get('/debug/faststart', (req, res) => {
   const cachedKeys = fastStartCache.keys();
   const cachedTracks = cachedKeys.map((id) => {
     const t = findTrack(id);
-    const buf = fastStartCache.get(id);
+    const buf = fastStartCache.peek(id);
     return {
       id,
       title: t?.title || 'Unknown',
       artist: t?.artist || 'Unknown',
       cachedBytes: buf ? buf.length : 0,
+      active: activeStreamCounts.has(String(id)),
     };
   });
   res.json({
     fastStartCacheSize: fastStartCache.size,
-    fastStartCapacity: 10,
+    fastStartBytes: fastStartCache.totalBytes,
+    fastStartMaxBytes: fastStartCache.maxBytes,
+    prewarmBytesPerTrack: FAST_START_BYTES,
+    tagSliceCacheSize: tagSliceCache.size,
+    tagSliceBytes: tagSliceCache.totalBytes,
+    tagSliceMaxBytes: tagSliceCache.maxBytes,
     mediaCacheSize: mediaCache.size,
     mediaCacheCapacity: mediaCache.maxSize,
+    activeStreams: Array.from(activeStreamCounts.keys()),
+    prewarmScheduler: prewarmScheduler.stats(),
+    memory: memoryGuard.snapshot(),
     totalTracksInLibrary: trackIndex.length,
     cachedTracks,
   });
@@ -2945,10 +3094,14 @@ app.get('/debug/faststart', (req, res) => {
 // Clear Fast-Start RAM cache endpoint
 app.get('/debug/faststart/clear', (req, res) => {
   fastStartCache.clear();
+  tagSliceCache.clear();
+  prewarmScheduler.clearPending();
+  if (typeof global.gc === 'function') global.gc();
   res.json({
     status: 'ok',
-    message: 'fastStartCache cleared successfully',
+    message: 'RAM audio caches cleared successfully',
     fastStartCacheSize: fastStartCache.size,
+    memory: memoryGuard.snapshot(),
   });
 });
 

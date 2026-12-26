@@ -10,7 +10,7 @@
   "scripts": {
     "login": "node login.js",
     "setup": "node setup.js",
-    "start": "node index.js"
+    "start": "node --expose-gc --max-old-space-size=320 index.js"
   },
   "dependencies": {
     "big-integer": "^1.6.52",
